@@ -1,0 +1,26 @@
+# Python
+__pycache__/
+*.py[cod]
+venv/
+.venv/
+
+# Dataset
+data/
+*.pdf
+
+# Kaggle
+.kaggle/
+kaggle.json
+
+# Environment variables / secrets
+.env
+.env.*
+
+# IDE
+.vscode/
+
+# Generated files
+output/
+embeddings/
+vector_db/
+logs/
