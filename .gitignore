@@ -24,3 +24,4 @@ output/
 embeddings/
 vector_db/
 logs/
+extracted_text.txt
