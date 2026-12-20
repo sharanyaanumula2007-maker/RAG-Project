@@ -6,7 +6,6 @@ from pathlib import Path
 from sentence_transformers import SentenceTransformer
 
 
-# Configuration
 DATA_FOLDER = "data"
 VECTOR_DB_FOLDER = "vector_db"
 
@@ -15,16 +14,17 @@ COLLECTION_NAME = "legal_cases_v2"
 CHUNK_SIZE = 1000
 CHUNK_OVERLAP = 150
 
+EMBEDDING_BATCH_SIZE = 32
+INSERT_BATCH_SIZE = 100
+
 MODEL_NAME = "all-MiniLM-L6-v2"
 
 
-# Load embedding model
 print("Loading embedding model...")
 
 model = SentenceTransformer(MODEL_NAME)
 
 
-# Initialize ChromaDB
 client = chromadb.PersistentClient(
     path=VECTOR_DB_FOLDER
 )
@@ -35,27 +35,24 @@ collection = client.get_or_create_collection(
 )
 
 
-# Extract text from PDF
 def extract_pdf_text(pdf_path):
 
     text = ""
 
     try:
-        document = fitz.open(pdf_path)
+        with fitz.open(pdf_path) as document:
 
-        for page in document:
-            text += page.get_text("text") + "\n"
-
-        document.close()
+            for page in document:
+                text += page.get_text("text") + "\n"
 
     except Exception as e:
+
         print(f"Error reading {pdf_path}: {e}")
         return ""
 
     return text
 
 
-# Split text into chunks
 def create_chunks(text):
 
     chunks = []
@@ -76,36 +73,55 @@ def create_chunks(text):
     return chunks
 
 
-# Process individual PDF
+def is_already_indexed(pdf_path):
+
+    absolute_path = str(pdf_path.resolve())
+
+    result = collection.get(
+        where={"pdf_path": absolute_path},
+        include=["metadatas"],
+        limit=1
+    )
+
+    if not result["ids"]:
+        return False
+
+    metadata = result["metadatas"][0]
+
+    current_modified = os.path.getmtime(pdf_path)
+
+    stored_modified = metadata.get("modified_time")
+
+    return stored_modified is not None and abs(
+        stored_modified - current_modified
+    ) < 0.001
+
+
 def process_pdf(pdf_path):
 
     print(f"\nProcessing: {pdf_path.name}")
 
-    text = extract_pdf_text(str(pdf_path))
+    text = extract_pdf_text(pdf_path)
 
     if not text.strip():
         print("No extractable text found.")
-        return
+        return False
 
     chunks = create_chunks(text)
 
     if not chunks:
         print("No chunks generated.")
-        return
+        return False
 
-    # Store original PDF path in metadata
     absolute_path = str(pdf_path.resolve())
 
-    # Remove previous records for this PDF
-    collection.delete(
-        where={"pdf_path": absolute_path}
-    )
+    modified_time = os.path.getmtime(pdf_path)
 
-    # Generate embeddings
     embeddings = model.encode(
         chunks,
-        batch_size=32,
-        normalize_embeddings=True
+        batch_size=EMBEDDING_BATCH_SIZE,
+        normalize_embeddings=True,
+        show_progress_bar=False
     )
 
     ids = [
@@ -117,15 +133,19 @@ def process_pdf(pdf_path):
         {
             "pdf_path": absolute_path,
             "file_name": pdf_path.name,
-            "chunk_index": i
+            "chunk_index": i,
+            "modified_time": modified_time
         }
         for i in range(len(chunks))
     ]
 
-    # Store in batches
-    for start in range(0, len(chunks), 100):
+    collection.delete(
+        where={"pdf_path": absolute_path}
+    )
 
-        end = start + 100
+    for start in range(0, len(chunks), INSERT_BATCH_SIZE):
+
+        end = start + INSERT_BATCH_SIZE
 
         collection.add(
             ids=ids[start:end],
@@ -136,8 +156,9 @@ def process_pdf(pdf_path):
 
     print(f"Chunks stored: {len(chunks)}")
 
+    return True
 
-# Main function
+
 def main():
 
     data_path = Path(DATA_FOLDER)
@@ -150,14 +171,67 @@ def main():
         print("No PDF files found.")
         return
 
-    for pdf_path in pdf_files:
-        process_pdf(pdf_path)
+    processed = 0
+    skipped = 0
+    failed = 0
+
+    current_paths = {
+        str(pdf.resolve())
+        for pdf in pdf_files
+    }
+
+    existing = collection.get(
+        include=["metadatas"]
+    )
+
+    existing_paths = {
+        metadata["pdf_path"]
+        for metadata in existing["metadatas"]
+    }
+
+    deleted_paths = existing_paths - current_paths
+
+    for path in deleted_paths:
+
+        collection.delete(
+            where={"pdf_path": path}
+        )
+
+        print(f"Removed deleted PDF: {path}")
+
+    for index, pdf_path in enumerate(pdf_files, start=1):
+
+        print(f"\n[{index}/{len(pdf_files)}]")
+
+        try:
+
+            if is_already_indexed(pdf_path):
+
+                print(f"Skipped: {pdf_path.name}")
+                skipped += 1
+                continue
+
+            if process_pdf(pdf_path):
+                processed += 1
+
+            else:
+                failed += 1
+
+        except Exception as e:
+
+            print(f"Failed: {pdf_path.name} - {e}")
+            failed += 1
+
+    print("\n========== INDEXING REPORT ==========")
+
+    print(f"Total PDFs found: {len(pdf_files)}")
+    print(f"New/updated PDFs: {processed}")
+    print(f"Skipped PDFs: {skipped}")
+    print(f"Failed PDFs: {failed}")
+
+    print(f"Total indexed chunks: {collection.count()}")
 
     print("\n========== INDEXING COMPLETED ==========")
-
-    print("Total indexed chunks:", collection.count())
-
-    print("========================================")
 
 
 if __name__ == "__main__":
